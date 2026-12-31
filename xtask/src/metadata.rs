@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::path::PathBuf;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use crate::workspace_root;
 #[derive(Deserialize)]
 struct Workspace {
     packages: Vec<Package>,
+    target_directory: PathBuf,
 }
 
 /// One package in the checked Cargo workspace.
@@ -67,6 +69,9 @@ fn version(output: Option<&str>) -> Option<String> {
 /// Workspace identity and tool versions observed before validation begins.
 #[derive(Serialize)]
 pub struct BuildInfo {
+    /// Cargo's target directory for the HTML coverage check.
+    #[serde(skip)]
+    pub target_directory: Option<PathBuf>,
     timestamp: i64,
     /// UTC start time with millisecond precision.
     pub started_at: String,
@@ -115,7 +120,10 @@ impl BuildInfo {
             "--no-deps",
         ]))
         .and_then(|s| serde_json::from_str::<Workspace>(&s).ok());
-        let packages = workspace.map_or_else(Vec::new, |w| w.packages);
+        let (packages, target_directory) = workspace.map_or_else(
+            || (Vec::new(), None),
+            |w| (w.packages, Some(w.target_directory)),
+        );
 
         let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let verbose = probe(Command::new(rustc).arg("-vV"));
@@ -141,6 +149,7 @@ impl BuildInfo {
         }
 
         Self {
+            target_directory,
             timestamp,
             started_at,
             commit,
@@ -165,6 +174,7 @@ impl BuildInfo {
     /// - [`crate::report::Report::new`]
     pub fn fixture() -> Self {
         BuildInfo {
+            target_directory: None,
             timestamp: 0,
             started_at: "1970-01-01T00:00:00Z".into(),
             commit: "abc123".into(),

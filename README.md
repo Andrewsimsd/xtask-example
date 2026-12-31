@@ -43,8 +43,12 @@ a failure.
 | --- | --- |
 | `cargo xtask help` | List commands and checks. Also accepts `-h`, `--help` or no arguments. |
 | `cargo xtask setup` | Install `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny` and `cargo-audit` with `cargo install --locked`. |
-| `cargo xtask ci` | Run every check below in order, then save the results under `artifacts/`. |
+| `cargo xtask ci` | Run each check once and save text and JSON reports with machine-readable evidence under `artifacts/`. |
 | `cargo xtask clean` | Delete saved CI reports and print how many files were removed. |
+| `cargo xtask insight [kind] <input>` | Print a Bitbucket Code Insights JSON payload. The default kind is `nextest`. |
+| `cargo xtask annotations <input> <output>` | Render a saved artifact. The [shell wrapper](ci/insights/annotations.sh) translates the verdict to an exit code. |
+| `cargo xtask comparison <directory>` | Validate the paired scans staged by [collect.sh](ci/insights/collect.sh). |
+| `cargo xtask test-results <junit.xml>` | Export validated test totals, failed IDs and available panic sites for local annotations. |
 
 To run one check, use `cargo xtask <name>` or `cargo xtask run <name>`.
 For example, `cargo xtask nextest` runs the example's tests. Individual checks
@@ -56,8 +60,25 @@ leave the combined CI reports alone.
 | `deny` | Check advisories, dependency bans, licenses and sources with `cargo-deny`. |
 | `check` | Type-check the project with the release profile. |
 | `clippy` | Lint the workspace with pedantic lints enabled and warnings treated as errors. |
-| `nextest` | Test the workspace with Nextest. Only CI selects the `ci` profile. |
-| `llvm-cov` | Run the tests under coverage and generate HTML, normally at `target/llvm-cov/html/index.html`. |
+| `nextest` | Test the workspace with Nextest. The primary CI run selects the `ci` profile. |
+| `llvm-cov` | Rerun the tests under coverage and generate HTML, normally at `target/llvm-cov/html/index.html`. CI uses the separate `coverage` profile. |
+
+## Generate Bitbucket annotations locally
+
+Run `cargo xtask ci` once. Give the [offline renderer](ci/insights/annotations.sh)
+the exact JSON path it prints, including when a policy check fails. Replace
+the example filename below with that path.
+
+```sh
+sh ci/insights/annotations.sh artifacts/ci-report-20261228T224438640Z-fcf41defd677.json
+```
+
+Alternatively, set `XTASK_CI_REPORT` and omit the argument. Use a POSIX shell
+or Git Bash. The wrapper runs the locked xtask offline or uses a prebuilt
+binary selected with `XTASK_BIN`. Rendering never reruns CI, reads the
+tested source or uploads files. The bundle contains reports and individual
+annotation bodies for manual PUT requests. See the [annotation guide](ci/insights/README.md)
+for exit codes, optional target comparison and endpoints.
 
 ## Run in Bamboo or GitLab CI
 
@@ -71,6 +92,94 @@ leave the combined CI reports alone.
 3. Configure artifact publication to run even on failure. If xtask printed
    two `Generated report:` paths, publish only that pair. Earlier runs can
    leave other files under `artifacts/`.
+
+## Convert saved results to summary reports
+
+The [shell scripts in `ci/insights/`](ci/insights/) convert saved results into
+[Bitbucket Data Center Code Insights reports](https://developer.atlassian.com/server/bitbucket/rest/v1002/api-group-builds-and-deployments/).
+They use a POSIX shell, `mktemp` and Cargo to run the
+[converter](xtask/src/insight.rs) with `xtask/Cargo.lock`. Git Bash works on
+Windows. Conversion runs no checks and performs no upload. These summaries
+lack individual diagnostics. Use the [local generator](ci/insights/README.md)
+for annotations. Both workflows use the same keys, so choose one report
+per check and commit.
+
+| Kind | Script | What the verdict covers |
+| --- | --- | --- |
+| `nextest` | [nextest-insight.sh](ci/insights/nextest-insight.sh) | Executed tests, with totals, reported skips, duration, run ID and failed test IDs. A run with no executed tests omits the verdict. |
+| `audit` | [audit-insight.sh](ci/insights/audit-insight.sh) | The `cargo audit` check. |
+| `deny` | [deny-insight.sh](ci/insights/deny-insight.sh) | The `cargo deny` policy check. |
+| `clippy` | [clippy-insight.sh](ci/insights/clippy-insight.sh) | The `cargo clippy` lint check. |
+| `build` | [build-insight.sh](ci/insights/build-insight.sh) | All CI checks, with counts, failed check names, total duration and commit. |
+
+Nextest reads `target/nextest/ci/junit.xml` by default. Create it with
+`cargo xtask ci` or `cargo nextest run --workspace --profile ci`. The other
+four scripts require the **exact JSON path printed by this CI run**. Supply
+it as the first argument or set `XTASK_CI_REPORT`. An argument takes precedence.
+
+```sh
+sh ci/insights/nextest-insight.sh
+sh ci/insights/deny-insight.sh "build reports/ci-report-example.json" "reports/deny.json"
+sh ci/insights/clippy-insight.sh "$XTASK_CI_REPORT" -
+```
+
+Each script writes `artifacts/<kind>-insight.json` by default. Pass both paths
+to choose an output file, or use `-` as the second argument for stdout.
+Defaults are relative to the repository. Custom paths are relative to the
+calling directory. Each script accepts `--help`.
+
+Audit, deny and Clippy each use their own verdict, command, duration and
+first diagnostic, with exit code and tool version when available. These
+shell summaries omit individual advisory and lint counts. Review
+diagnostics for sensitive information before publishing to pull requests.
+A valid failure produces `FAIL` and a successful conversion. Invalid input
+leaves any previous output intact. `cargo xtask clean` preserves these payloads.
+
+### Optional Bamboo summary example
+
+Use a fresh checkout for each build. From the repository root, save the
+current run's stdout in the validation task and return the original CI status.
+
+```sh
+set -eu
+mkdir -p target
+status=0
+cargo xtask ci > target/xtask-ci.log || status=$?
+cat target/xtask-ci.log
+exit "$status"
+```
+
+Configure a Bamboo final task to run in the same checkout even when validation
+fails. Configure authentication separately on the agent. Set
+`BITBUCKET_REPORTS_URL` to the reports endpoint for the tested commit, following
+[Atlassian's CI guide](https://developer.atlassian.com/server/bitbucket/tutorials-and-examples/code-insights-tutorial/).
+
+```text
+https://<bitbucket>/rest/insights/latest/projects/<projectKey>/repos/<repositorySlug>/commits/<commitId>/reports
+```
+
+The final task selects the saved report once. It publishes each successful
+conversion under a distinct stable key, so one missing input cannot cause
+an older payload to be uploaded.
+
+```sh
+set -eu
+XTASK_CI_REPORT=$(sed -n 's/^Generated report: \(.*\.json\)$/\1/p' target/xtask-ci.log)
+: "${XTASK_CI_REPORT:?No JSON report from this build}"
+export XTASK_CI_REPORT
+status=0
+for kind in nextest audit deny clippy build; do
+    if sh "ci/insights/$kind-insight.sh"; then
+        curl --fail --silent --show-error --request PUT \
+          --header 'Content-Type: application/json' \
+          --data-binary "@artifacts/$kind-insight.json" \
+          "$BITBUCKET_REPORTS_URL/xtask-$kind" || status=1
+    else
+        status=1
+    fi
+done
+exit "$status"
+```
 
 ## CI reports
 
@@ -108,6 +217,11 @@ Nextest      4999 of 5000 tests passed
   Each entry records the ID, `FAILED` status, duration in seconds when
   available, and attempt count. Execution errors count as failures. The
   array is empty if every test that ran passed.
+- **Annotation evidence** appears under `evidence` in JSON. Version 1 records
+  audit results, deny diagnostics and category counts, Clippy messages and
+  completion, verified panic sites and the separate coverage test run.
+  Preserve this JSON file for later rendering. Older summaries alone lack
+  sufficient evidence.
 - **Build metadata** includes the full Git commit, branch,
   working tree state, `Cargo.lock` Git blob ID, package versions, host and tool
   versions at the start of the run. A dirty tree means the commit alone cannot
@@ -122,6 +236,8 @@ invalid, or the reports cannot be written. Missing test evidence produces
 The [Nextest CI profile](.config/nextest.toml) disables fail-fast and writes
 `target/nextest/ci/junit.xml` relative to the workspace root. xtask clears
 the previous file and reads the new results before coverage reruns the tests.
+Coverage writes `target/nextest/coverage/junit.xml`. CI checks that the
+test counts and failure IDs agree and the HTML report was regenerated.
 CI limits per-test console output to failures during both runs. Standalone
 `cargo xtask nextest` uses the usual Nextest output settings.
 
@@ -138,7 +254,9 @@ flowchart TD
     D -->|No| F["Fail the check and mark results unavailable"]
     E --> G["Run coverage separately"]
     F --> G
-    G --> H["Write text and JSON reports"]
+    G --> H["Validate coverage XML and fresh HTML"]
+    H --> I["Write text and JSON reports"]
+    I --> J["Render manual PUT bodies from saved JSON"]
 ```
 
 ### Clean up reports
@@ -159,7 +277,12 @@ cargo test --all-features
 cargo test --manifest-path xtask/Cargo.toml --all-features
 cargo fmt --manifest-path xtask/Cargo.toml --all -- --check
 cargo clippy --manifest-path xtask/Cargo.toml --all-targets --all-features -- -D warnings -W clippy::pedantic
+sh ci/insights/test-annotations.sh
 ```
+
+Run `sh ci/insights/test-insights.sh` separately to exercise all five scripts
+from a temporary directory. It checks input selection, paths with spaces,
+stdout, preservation on error and protection against overwriting the input.
 
 ### Navigate the code
 
@@ -190,6 +313,6 @@ version reporting. Update the [CLI test](xtask/tests/cli.rs), add regression
 coverage and update the command table.
 
 The root example has no dependencies. xtask uses `roxmltree` for Nextest JUnit
-XML, `serde` and `serde_json` for Cargo metadata and JSON reports, and `jiff`
-for UTC timestamps. See [STYLE.md](STYLE.md) for conventions and
+XML, `serde` and `serde_json` for Cargo metadata and JSON reports, `jiff`
+for UTC timestamps and `sha2` for stable annotation IDs. See [STYLE.md](STYLE.md) for conventions and
 [AGENTS.md](AGENTS.md) for the full validation checklist.

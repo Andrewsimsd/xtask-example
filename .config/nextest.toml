@@ -6,3 +6,10 @@ fail-fast = false
 
 [profile.ci.junit]
 path = "junit.xml"
+
+# Keep the primary run available to the standalone Nextest converter.
+[profile.coverage]
+fail-fast = false
+
+[profile.coverage.junit]
+path = "junit.xml"

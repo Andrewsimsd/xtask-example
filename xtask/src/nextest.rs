@@ -87,6 +87,40 @@ pub struct TestCase {
     pub duration_seconds: Option<f64>,
     /// Includes the original attempt and any retries.
     pub attempts: usize,
+    /// Optional panic site for local annotation generation only.
+    #[serde(skip)]
+    pub panic_site: Option<(String, usize)>,
+}
+
+/// Extract a relative Rust source location from an unambiguous panic header.
+/// Do not retain assertion details, captured output or absolute paths.
+///
+/// # See also
+///
+/// - [`parse_case`]
+/// - [`crate::insight::test_results`]
+fn panic_site(message: &str) -> Option<(String, usize)> {
+    let header = message
+        .trim_start()
+        .lines()
+        .next()?
+        .strip_prefix("thread ")?;
+    let (_, site) = header.split_once(" panicked at ")?;
+    let (site, column) = site.strip_suffix(':').unwrap_or(site).rsplit_once(':')?;
+    let (file, line) = site.rsplit_once(':')?;
+    let file = file.replace('\\', "/");
+    let line = line.parse().ok()?;
+    if !Path::new(&file)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
+        || file.contains(':')
+        || file.split('/').any(|part| matches!(part, "" | "." | ".."))
+        || line == 0
+        || column.parse::<usize>().ok()? == 0
+    {
+        return None;
+    }
+    Some((file, line))
 }
 
 /// Clear the previous CI result and return the path for the new run.
@@ -103,9 +137,26 @@ pub struct TestCase {
 /// - [`crate::workspace_root`]
 /// - [`crate::runner::run`]
 pub fn prepare(workspace: &Path) -> Result<PathBuf, String> {
+    prepare_profile(workspace, "ci")
+}
+
+/// Return a clean evidence path for one of the configured Nextest profiles.
+///
+/// # Errors
+///
+/// Reports failure to remove a previous report.
+///
+/// # See also
+///
+/// - [`prepare`]
+/// - [`read`]
+pub fn prepare_profile(workspace: &Path, profile: &str) -> Result<PathBuf, String> {
     // Nextest resolves [store].dir relative to the workspace, independent of
     // Cargo's build output. Keep this in sync with .config/nextest.toml.
-    let path = workspace.join("target/nextest/ci/junit.xml");
+    let path = workspace
+        .join("target/nextest")
+        .join(profile)
+        .join("junit.xml");
     match fs::remove_file(&path) {
         Ok(()) => Ok(path),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(path),
@@ -190,9 +241,13 @@ fn parse_case(
     let duration_seconds = case.attribute("time").map(seconds).transpose()?;
     let mut outcome = None;
     let mut retries = 0;
+    let mut site = None;
     for child in case.children().filter(Node::is_element) {
         let status = match child.tag_name().name() {
-            "failure" => TestOutcome::Failed,
+            "failure" => {
+                site = child.attribute("message").and_then(panic_site);
+                TestOutcome::Failed
+            }
             "error" => TestOutcome::Error,
             "skipped" => TestOutcome::Skipped,
             "flakyFailure" | "flakyError" | "rerunFailure" | "rerunError" => {
@@ -221,6 +276,7 @@ fn parse_case(
             status,
             duration_seconds,
             attempts: 1 + retries,
+            panic_site: site,
         }),
     )
 }
@@ -352,9 +408,37 @@ pub(super) fn parse(xml: &str) -> Result<NextestRun, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, prepare, read};
+    use super::{panic_site, parse, prepare, read};
     use crate::test_support::in_temp_dir;
     use std::fs;
+
+    /// Accept both panic header formats and omit machine-specific or ambiguous paths.
+    ///
+    /// # See also
+    ///
+    /// - [`panic_site`]
+    /// - [`crate::insight::test_results`]
+    #[test]
+    fn panic_headers_require_relative_rust_locations() {
+        for header in [
+            r"thread 'test' (123) panicked at src\main.rs:50:5",
+            "thread 'test' panicked at src/main.rs:50:5:\nassertion failed",
+        ] {
+            assert_eq!(panic_site(header), Some(("src/main.rs".into(), 50)));
+        }
+        for path in [
+            "/lib.rs:1:1",
+            "C:/lib.rs:1:1",
+            "../lib.rs:1:1",
+            "lib.rs:0:5",
+            "unknown",
+        ] {
+            assert_eq!(
+                panic_site(&format!("thread 'test' panicked at {path}")),
+                None
+            );
+        }
+    }
 
     const MIXED: &str = r#"
         <testsuites uuid="c53ddc80-b614-4ebf-9346-fbb0fb2290f9"

@@ -3,15 +3,37 @@
 //! [`CHECKS`] defines the accepted names, help order and CI execution order.
 //! [`parse`] returns a [`Task`] for [`crate::runner::run`] to execute.
 
+use std::path::Path;
+
 /// A validated invocation, ready to execute without looking up names again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Task {
+pub enum Task<'a> {
     Help,
     Setup,
     Ci,
     Clean,
+    /// Convert saved results to one Code Insights request body.
+    Insight(InsightKind, &'a Path),
+    /// Read complete Nextest evidence for the local annotation generator.
+    TestResults(&'a Path),
+    /// Render one CI or comparison artifact in a fresh output directory.
+    Annotations(&'a Path, &'a Path),
+    /// Assemble the two scans prepared by the local collection script.
+    Comparison(&'a Path),
     Check(Check),
 }
+
+/// The verdict to extract from a Nextest XML file or saved CI report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsightKind {
+    Nextest,
+    Audit,
+    Deny,
+    Clippy,
+    Build,
+}
+
+const INSIGHT_USAGE: &str = "Usage: cargo xtask insight [nextest|audit|deny|clippy|build] <input>";
 
 /// A Cargo subcommand and its standalone arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +77,8 @@ impl Check {
         self.name == "nextest"
     }
 
-    /// Build the CI argument list, selecting the reporting profile for Nextest
-    /// while leaving standalone arguments unchanged.
+    /// Collect machine-readable diagnostics and independent test reports in CI.
+    /// Clippy warnings are enforced after collecting all compiler messages.
     ///
     /// # See also
     ///
@@ -64,11 +86,29 @@ impl Check {
     /// - [`Check::args`]
     /// - [`crate::runner::run`]
     pub fn ci_args(self) -> Vec<&'static str> {
-        let mut args = self.args.to_vec();
-        if self.reports_tests() {
-            args.extend(["--profile", "ci"]);
+        match self.name {
+            "audit" => vec!["audit", "--json"],
+            "deny" => vec!["deny", "--format", "json", "check", "all", "--show-stats"],
+            "clippy" => vec![
+                "clippy",
+                "--workspace",
+                "--message-format=json",
+                "--",
+                "-W",
+                "clippy::pedantic",
+            ],
+            "nextest" => vec!["nextest", "run", "--workspace", "--profile", "ci"],
+            "llvm-cov" => vec![
+                "llvm-cov",
+                "nextest",
+                "--workspace",
+                "--profile",
+                "coverage",
+                "--ignore-run-fail",
+                "--html",
+            ],
+            _ => self.args.to_vec(),
         }
-        args
     }
 }
 
@@ -120,20 +160,42 @@ pub const CHECKS: &[Check] = &[
 ///
 /// # Errors
 ///
-/// Rejects unknown names, a missing check after `run`, and extra arguments.
+/// Rejects unknown names, missing check names or insight paths, and extra arguments.
 ///
 /// # See also
 ///
 /// - [`Task`]
 /// - [`CHECKS`]
+/// - [`Task::Insight`]
 /// - [`print_help`]
 /// - [`crate::runner::run`]
-pub fn parse(args: &[&str]) -> Result<Task, String> {
+pub fn parse<'a>(args: &[&'a str]) -> Result<Task<'a>, String> {
     match args {
         [] | ["help" | "--help" | "-h"] => Ok(Task::Help),
         ["setup"] => Ok(Task::Setup),
         ["ci"] => Ok(Task::Ci),
         ["clean"] => Ok(Task::Clean),
+        ["annotations", input, output] if !input.is_empty() && !output.is_empty() => {
+            Ok(Task::Annotations(Path::new(*input), Path::new(*output)))
+        }
+        ["comparison", path] if !path.is_empty() => Ok(Task::Comparison(Path::new(*path))),
+        ["test-results", input] if !input.is_empty() => Ok(Task::TestResults(Path::new(*input))),
+        ["test-results", ..] => Err("Usage: cargo xtask test-results <junit.xml>".into()),
+        ["insight", input] if !input.is_empty() => {
+            Ok(Task::Insight(InsightKind::Nextest, Path::new(*input)))
+        }
+        ["insight", kind, input] if !input.is_empty() => {
+            let kind = match *kind {
+                "nextest" => InsightKind::Nextest,
+                "audit" => InsightKind::Audit,
+                "deny" => InsightKind::Deny,
+                "clippy" => InsightKind::Clippy,
+                "build" => InsightKind::Build,
+                _ => return Err(format!("Unknown insight kind: {kind}. {INSIGHT_USAGE}")),
+            };
+            Ok(Task::Insight(kind, Path::new(*input)))
+        }
+        ["insight", ..] => Err(INSIGHT_USAGE.into()),
         ["run"] => {
             Err("Missing check name. Use cargo xtask run <name>. See cargo xtask help".into())
         }
@@ -165,7 +227,12 @@ pub fn print_help() {
     println!("  setup     Install the Cargo extensions used by CI");
     println!("  ci        Run all checks and save text and JSON reports in artifacts/");
     println!("  clean     Remove only CI report files from artifacts/");
+    println!("  insight   Convert Nextest XML or a CI report to Code Insights JSON on stdout");
+    println!("  annotations <input> <output>   Generate report and annotation files offline");
+    println!("  comparison <directory>         Validate the paired scans from collect.sh");
+    println!("  test-results <junit.xml>   Print validated Nextest totals and failures as JSON");
     println!("  help      Display this message");
+    println!("\n{INSIGHT_USAGE} (default kind: nextest)");
     println!("\nIndividual checks (cargo xtask [run] <name>):");
     for check in CHECKS {
         println!("  {:<9} {}", check.name, check.description);
@@ -213,6 +280,44 @@ mod tests {
         }
     }
 
+    /// Resolve each conversion kind and preserve the one-path Nextest shortcut.
+    ///
+    /// # See also
+    ///
+    /// - [`Task::Insight`]
+    /// - [`parse`]
+    #[test]
+    fn insight_accepts_a_path_but_is_not_a_check() {
+        let input = "test results";
+        for (name, kind) in [
+            ("nextest", InsightKind::Nextest),
+            ("audit", InsightKind::Audit),
+            ("deny", InsightKind::Deny),
+            ("clippy", InsightKind::Clippy),
+            ("build", InsightKind::Build),
+        ] {
+            assert_eq!(
+                parse(&["insight", name, input]),
+                Ok(Task::Insight(kind, Path::new(input)))
+            );
+        }
+        assert_eq!(
+            parse(&["insight", input]),
+            parse(&["insight", "nextest", input])
+        );
+        assert!(parse(&["insight"]).is_err());
+        assert!(parse(&["insight", ""]).is_err());
+        assert!(parse(&["insight", "input", "extra"]).is_err());
+        assert!(parse(&["insight", "audit", ""]).is_err());
+        assert!(parse(&["insight", "audit", input, "extra"]).is_err());
+        assert!(parse(&["run", "insight"]).is_err());
+        assert_eq!(
+            parse(&["test-results", input]),
+            Ok(Task::TestResults(Path::new(input)))
+        );
+        assert!(parse(&["test-results"]).is_err());
+    }
+
     /// Ensure malformed invocations direct the caller to the help command.
     ///
     /// # See also
@@ -232,7 +337,7 @@ mod tests {
         }
     }
 
-    /// Check that selecting the CI profile leaves standalone and coverage arguments intact.
+    /// Keep individual commands strict and isolate machine output to CI.
     ///
     /// # See also
     ///
@@ -240,7 +345,7 @@ mod tests {
     /// - [`Check::reports_tests`]
     /// - [`parse`]
     #[test]
-    fn only_the_primary_ci_run_selects_the_reporting_profile() {
+    fn only_ci_requests_machine_readable_results() {
         let Task::Check(primary) = parse(&["nextest"]).unwrap() else {
             panic!("nextest must be a standalone check")
         };
@@ -249,8 +354,21 @@ mod tests {
             primary.ci_args(),
             ["nextest", "run", "--workspace", "--profile", "ci"]
         );
-        for &check in CHECKS.iter().filter(|&&c| c != primary) {
-            assert_eq!(check.ci_args(), check.args);
+        for &check in CHECKS {
+            let args = check.ci_args();
+            assert_eq!(check.reports_tests(), check == primary);
+            match check.name {
+                "audit" => assert!(args.contains(&"--json")),
+                "deny" => assert!(args.contains(&"--format")),
+                "clippy" => {
+                    assert!(args.contains(&"--message-format=json"));
+                    assert!(check.args.contains(&"-D"));
+                    assert!(!args.contains(&"-D"));
+                }
+                "llvm-cov" => assert!(args.contains(&"coverage")),
+                "nextest" => assert!(!check.args.contains(&"--profile")),
+                _ => assert_eq!(args, check.args),
+            }
         }
     }
 }

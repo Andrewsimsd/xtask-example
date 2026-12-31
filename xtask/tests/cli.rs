@@ -21,6 +21,7 @@ fn help_lists_available_tasks_on_stdout() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("Usage: cargo xtask"));
+    assert!(help.contains("insight [nextest|audit|deny|clippy|build] <input>"));
     let commands: Vec<_> = help
         .lines()
         .filter_map(|line| line.strip_prefix("  "))
@@ -36,7 +37,19 @@ fn help_lists_available_tasks_on_stdout() {
     assert_eq!(
         commands,
         [
-            "setup", "ci", "clean", "help", "audit", "deny", "check", "clippy", "nextest",
+            "setup",
+            "ci",
+            "clean",
+            "insight",
+            "annotations",
+            "comparison",
+            "test-results",
+            "help",
+            "audit",
+            "deny",
+            "check",
+            "clippy",
+            "nextest",
             "llvm-cov"
         ]
     );

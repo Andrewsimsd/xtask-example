@@ -8,9 +8,16 @@
 //! 3. [`nextest::read`] verifies the primary run and retains only failed cases.
 //! 4. [`report::Report::write`] saves text and JSON via [`artifacts::write_pair`].
 //!    [`artifacts::clean`] removes the saved reports on request.
+//!    [`evidence::Evidence`] makes the saved JSON sufficient for offline annotations.
+//!
+//! To convert existing Nextest or CI results without running checks, follow
+//! [`cli::Task::Insight`] to [`insight::write`].
 
+mod annotations;
 mod artifacts;
 mod cli;
+mod evidence;
+mod insight;
 mod metadata;
 mod nextest;
 mod report;

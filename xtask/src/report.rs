@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::evidence::Evidence;
 use crate::metadata::BuildInfo;
 use crate::nextest::NextestRun;
 use crate::{TaskResult, artifacts};
@@ -124,7 +125,7 @@ impl CheckResult {
     ///
     /// - [`CheckResult::error`]
     /// - [`CheckResult::record_nextest`]
-    fn fail(&mut self, reason: String) {
+    pub fn fail(&mut self, reason: String) {
         self.outcome = CheckOutcome::Failed(match self.error() {
             Some(error) => format!("{error}. {reason}"),
             None => reason,
@@ -135,6 +136,8 @@ impl CheckResult {
 /// The CI record shared by the text formatter and JSON serializer.
 #[derive(Serialize)]
 pub struct Report {
+    /// Machine-readable results for offline Code Insights rendering.
+    pub evidence: Evidence,
     #[serde(flatten)]
     build: BuildInfo,
     status: &'static str,
@@ -175,6 +178,7 @@ impl Report {
             }
         }
         Self {
+            evidence: Evidence::default(),
             build,
             status: if failed.is_empty() {
                 "PASSED"

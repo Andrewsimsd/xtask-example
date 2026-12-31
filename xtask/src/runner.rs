@@ -10,9 +10,10 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::Instant;
 
 use crate::cli::{self, CHECKS, Task};
+use crate::evidence::{Coverage, Evidence};
 use crate::metadata::BuildInfo;
 use crate::report::{CheckResult, Report};
-use crate::{TaskResult, artifacts, nextest, workspace_root};
+use crate::{TaskResult, annotations, artifacts, insight, nextest, workspace_root};
 
 /// A Cargo package installed by `setup`, optionally at a pinned version.
 pub struct Tool {
@@ -57,7 +58,8 @@ pub const TOOLS: &[Tool] = &[
 /// - [`setup`]
 /// - [`ci`]
 /// - [`artifacts::clean`]
-pub fn run(task: Task) -> TaskResult {
+/// - [`insight::write`]
+pub fn run(task: Task<'_>) -> TaskResult {
     match task {
         Task::Help => {
             cli::print_help();
@@ -65,6 +67,10 @@ pub fn run(task: Task) -> TaskResult {
         }
         Task::Setup => setup(),
         Task::Ci => ci(),
+        Task::Insight(kind, input) => insight::write(kind, input, io::stdout().lock()),
+        Task::Annotations(input, output) => annotations::render(input, output),
+        Task::Comparison(path) => annotations::comparison(path),
+        Task::TestResults(input) => insight::test_results(input, io::stdout().lock()),
         Task::Clean => {
             let dir = artifacts::directory();
             let count = artifacts::clean(&dir)
@@ -229,6 +235,8 @@ fn setup() -> TaskResult {
 fn ci() -> TaskResult {
     let start = Instant::now();
     let build = BuildInfo::collect();
+    let clean = build.dirty == Some(false);
+    let mut evidence = Evidence::default();
     let mut checks = Vec::new();
     let mut tests = None;
 
@@ -239,13 +247,23 @@ fn ci() -> TaskResult {
         let junit = configured
             .reports_tests()
             .then(|| nextest::prepare(workspace_root()));
+        let coverage = (name == "llvm-cov").then(|| Coverage::prepare(&build));
         let started = Instant::now();
-        let result = run_for_report(&args);
-        let mut check = CheckResult::new(name, &args, result, started.elapsed());
+        let mut check = match name {
+            "audit" | "deny" | "clippy" => evidence.analyze(name, &args, clean),
+            _ => CheckResult::new(name, &args, run_for_report(&args), started.elapsed()),
+        };
 
         // Read the primary run immediately. Coverage runs Nextest a second time.
         if let Some(path) = junit {
             tests = check.record_nextest(path.and_then(|path| nextest::read(&path)));
+            if let Some(run) = &tests {
+                evidence.record_sites(run, clean);
+            }
+        }
+        if let Some(coverage) = coverage {
+            evidence.coverage =
+                check.record_nextest(coverage.and_then(|outputs| outputs.verify(tests.as_ref())));
         }
 
         if let Some(error) = check.error() {
@@ -256,7 +274,8 @@ fn ci() -> TaskResult {
         checks.push(check);
     }
 
-    let report = Report::new(build, checks, tests, start.elapsed());
+    let mut report = Report::new(build, checks, tests, start.elapsed());
+    report.evidence = evidence;
     println!("\n=== CI Summary ===");
     println!(
         "Checks: {} passed, {} failed",

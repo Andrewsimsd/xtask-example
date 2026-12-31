@@ -88,7 +88,7 @@ fn is_report(name: &str) -> bool {
 /// - [`fs::symlink_metadata`]
 /// - [`directory_exists`]
 /// - [`clean`]
-fn redirected(metadata: &Metadata) -> bool {
+pub(crate) fn redirected(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
