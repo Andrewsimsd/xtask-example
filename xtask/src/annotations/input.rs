@@ -1,10 +1,32 @@
-//! Read evidence version 1 without consulting any files beyond the selected JSON.
+//! Validate strict and paired evidence without consulting the checkout.
 
 use super::{
     CHECKS, Finding, Scan, VERSIONS, array, diagnostics, number, revision, text, validate_site,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Bind the PR gate to both externally supplied revisions before generating files.
+///
+/// # Errors
+///
+/// Rejects abbreviated IDs, strict reports, legacy comparisons and stale commit pairs.
+///
+/// # See also
+///
+/// - [`decode`]
+/// - [`revision`]
+pub(super) fn verify_pr(report: &Value, source: &str, target: &str) -> Result<(), String> {
+    revision(source)?;
+    revision(target)?;
+    if report["comparison_version"] != 2 {
+        return Err("PR mode requires a fresh paired artifact from collect.sh".into());
+    }
+    if report["source"] != source || report["target"] != target || source.len() != target.len() {
+        return Err("Comparison does not match the expected source and target commits".into());
+    }
+    Ok(())
+}
 
 /// Decode a saved CI report or a paired comparison artifact.
 ///
@@ -23,7 +45,7 @@ pub(super) fn decode(report: &Value) -> Result<(Value, Scan, Option<Scan>), Stri
         return Err("Missing tool versions".into());
     }
     if let Some(version) = report.get("comparison_version") {
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err("Unsupported comparison version".into());
         }
         revision(text(report, "source")?)?;
@@ -33,11 +55,10 @@ pub(super) fn decode(report: &Value) -> Result<(Value, Scan, Option<Scan>), Stri
             text(tools, key)?;
         }
         let metadata = json!({"source":report["source"],"target":report["target"],"tools":tools});
-        Ok((
-            metadata,
-            snapshot(&report["candidate"])?,
-            Some(snapshot(&report["baseline"])?),
-        ))
+        let mut runs = BTreeSet::new();
+        let current = snapshot(&report["candidate"], version == 2, &mut runs)?;
+        let baseline = snapshot(&report["baseline"], version == 2, &mut runs)?;
+        Ok((metadata, current, Some(baseline)))
     } else {
         revision(text(report, "commit")?)?;
         if !report
@@ -48,8 +69,113 @@ pub(super) fn decode(report: &Value) -> Result<(Value, Scan, Option<Scan>), Stri
         }
         let metadata = json!({"source":report["commit"], "target":null, "tools":tools,
             "dirty":report["dirty"],"run_id":report["nextest"]["run_id"]});
-        Ok((metadata, strict(report)?, None))
+        let mut scan = strict(report)?;
+        if report["dirty"] != false {
+            for finding in &mut scan.findings {
+                finding.location = None;
+            }
+        }
+        Ok((metadata, scan, None))
     }
+}
+
+/// Validate the policy properties assigned by each collector.
+///
+/// # See also
+///
+/// - [`snapshot`]
+/// - [`diagnostics::audit`]
+/// - [`diagnostics::deny`]
+fn valid_finding(finding: &Finding, check: &str, current: bool) -> bool {
+    let key = &finding.identity;
+    if finding.check != check
+        || finding.message.trim().is_empty()
+        || key.first().is_none_or(|s| s.trim().is_empty())
+    {
+        return false;
+    }
+    if let Some(url) = &finding.link {
+        let Some(rest) = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+        else {
+            return false;
+        };
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if host.split('.').any(|part| {
+            part.is_empty() || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        }) || url.len() > 2000
+            || url
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        {
+            return false;
+        }
+    }
+    let kind = finding.kind.as_str();
+    let blocking = finding.blocking;
+    if current && kind == "VULNERABILITY" && !blocking {
+        return false;
+    }
+    match check {
+        "audit" => {
+            key.len() == 4
+                && !key[1].trim().is_empty()
+                && !key[2].trim().is_empty()
+                && finding.location.is_none()
+                && (kind == "VULNERABILITY" || (!blocking && kind == "CODE_SMELL"))
+        }
+        "deny" => {
+            key.len() >= 2
+                && !key[1].trim().is_empty()
+                && finding.location.is_none()
+                && !matches!(
+                    key[0].as_str(),
+                    "index-failure" | "index-cache-load-failure"
+                )
+                && matches!(kind, "CODE_SMELL" | "VULNERABILITY")
+                && (key[0] != "vulnerability" || (kind == "VULNERABILITY" && blocking))
+        }
+        "clippy" => blocking && kind == "CODE_SMELL" && key.len() >= 2 && !key[1].trim().is_empty(),
+        "nextest" => blocking && kind == "BUG" && key.len() == 1,
+        _ => false,
+    }
+}
+
+/// Match saved process exits to actual findings and require four independent test runs.
+///
+/// # Errors
+///
+/// Rejects incomplete tools, missing HTML and reused primary or coverage evidence.
+///
+/// # See also
+///
+/// - [`snapshot`]
+/// - [`super::comparison`]
+fn completed(
+    data: &Value,
+    findings: &[Finding],
+    runs: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let blocking = |name: &str| findings.iter().any(|f| f.check == name && f.blocking);
+    let deny = number(data, "deny")?;
+    if number(data, "release")? != 0
+        || number(data, "clippy")? != 0
+        || number(data, "coverage")? != 0
+        || number(data, "html_bytes")? == 0
+        || number(data, "audit")? != usize::from(blocking("audit"))
+        || deny > 15
+        || (deny != 0) != blocking("deny")
+        || number(data, "nextest")? != if blocking("nextest") { 100 } else { 0 }
+    {
+        return Err("Incomplete comparison or conflicting check statuses".into());
+    }
+    for key in ["primary_id", "coverage_id"] {
+        if !runs.insert(text(data, key)?.to_owned()) {
+            return Err("Comparison reused Nextest evidence".into());
+        }
+    }
+    Ok(())
 }
 
 /// Decode one side of a frozen comparison, including checks with no findings.
@@ -62,8 +188,8 @@ pub(super) fn decode(report: &Value) -> Result<(Value, Scan, Option<Scan>), Stri
 ///
 /// - [`decode`]
 /// - [`super::comparison`]
-fn snapshot(data: &Value) -> Result<Scan, String> {
-    if data["release_checked"] != true || data["coverage_verified"] != true {
+fn snapshot(data: &Value, current: bool, runs: &mut BTreeSet<String>) -> Result<Scan, String> {
+    if !current && (data["release_checked"] != true || data["coverage_verified"] != true) {
         return Err("Incomplete comparison checks".into());
     }
     let mut findings = Vec::new();
@@ -76,24 +202,15 @@ fn snapshot(data: &Value) -> Result<Scan, String> {
         for record in records {
             let finding: Finding =
                 serde_json::from_value(record.clone()).map_err(|e| e.to_string())?;
-            if finding.check != check
-                || finding.identity.first().is_none_or(|s| s.trim().is_empty())
-                || finding.message.trim().is_empty()
-                || !matches!(
-                    finding.kind.as_str(),
-                    "VULNERABILITY" | "CODE_SMELL" | "BUG"
-                )
-                || (matches!(check, "clippy" | "nextest") && !finding.blocking)
-                || finding
-                    .link
-                    .as_deref()
-                    .is_some_and(|s| !s.starts_with("https://") && !s.starts_with("http://"))
-            {
+            if !valid_finding(&finding, check, current) {
                 return Err(format!("Invalid {check} finding"));
             }
             validate_site(finding.location.as_ref())?;
             findings.push(finding);
         }
+    }
+    if current {
+        completed(&data["completion"], &findings, runs)?;
     }
     let total = number(data, "tests")?;
     let passed = number(data, "passed")?;
@@ -314,6 +431,115 @@ mod fixtures {
             scan.findings[0].location,
             Some(("src/main.rs".to_owned(), 15))
         );
+    }
+
+    /// Suppress even a saved location when the working tree was modified or unknown.
+    ///
+    /// # See also
+    ///
+    /// - [`decode`]
+    /// - [`artifact`]
+    #[test]
+    fn unverifiable_source_has_no_inline_location() {
+        for dirty in [json!(true), Value::Null] {
+            let mut report = artifact();
+            report["dirty"] = dirty;
+            let (_, scan, _) = decode(&report).unwrap();
+            assert!(scan.findings[0].location.is_none());
+        }
+    }
+
+    /// Model a successful comparison with independent runs on each revision.
+    ///
+    /// # See also
+    ///
+    /// - [`verify_pr`]
+    /// - [`completed`]
+    fn pair() -> Value {
+        let mut tools = json!({"database":"d".repeat(40)});
+        for tool in VERSIONS {
+            tools[tool] = json!("test version");
+        }
+        let none = json!({"count":0,"findings":[]});
+        let scan = json!({"passed":1,"tests":1,
+            "completion":{"release":0,"coverage":0,"clippy":0,"audit":0,"deny":0,"nextest":0,
+                "html_bytes":1,"primary_id":"a","coverage_id":"b"},
+            "tools":{"audit":none,"deny":none,"clippy":none,"nextest":none}});
+        let mut report = json!({"comparison_version":2,"source":"a".repeat(40),
+            "target":"b".repeat(40),"tools":tools,"baseline":scan,"candidate":scan});
+        report["candidate"]["completion"]["primary_id"] = json!("c");
+        report["candidate"]["completion"]["coverage_id"] = json!("d");
+        report
+    }
+
+    /// A passing gate must belong to the expected pair and contain independent results.
+    ///
+    /// # See also
+    ///
+    /// - [`verify_pr`]
+    /// - [`pair`]
+    #[test]
+    fn pr_gate_requires_current_commits_and_complete_statuses() {
+        let source = "a".repeat(40);
+        let target = "b".repeat(40);
+        let report = pair();
+        verify_pr(&report, &source, &target).unwrap();
+        assert!(decode(&report).is_ok());
+        assert!(verify_pr(&artifact(), &source, &target).is_err());
+        assert!(verify_pr(&report, &target, &source).is_err());
+        assert!(verify_pr(&report, &source, "deadbeef").is_err());
+        let mut old = report.clone();
+        old["comparison_version"] = json!(1);
+        assert!(verify_pr(&old, &source, &target).is_err());
+        for (key, value) in [
+            ("html_bytes", json!(0)),
+            ("release", json!(1)),
+            ("coverage", json!(101)),
+            ("clippy", Value::Null),
+            ("audit", json!(1)),
+            ("deny", json!(4)),
+            ("nextest", json!(100)),
+            ("primary_id", json!("b")),
+            ("coverage_id", json!("c")),
+        ] {
+            let mut incomplete = report.clone();
+            incomplete["candidate"]["completion"][key] = value;
+            assert!(decode(&incomplete).is_err(), "{key}");
+        }
+    }
+
+    /// Policy downgrades and unsafe links or coordinates must not yield a passing report.
+    ///
+    /// # See also
+    ///
+    /// - [`valid_finding`]
+    /// - [`validate_site`]
+    #[test]
+    fn paired_findings_require_valid_kinds_identities_and_locations() {
+        let mut report = pair();
+        report["candidate"]["tools"]["clippy"] = json!({"count":1,"findings":[{
+            "check":"clippy","kind":"CODE_SMELL","identity":["dead_code","unused"],
+            "message":"unused","blocking":true,"location":["src/main.rs",10]
+        }]});
+        assert!(decode(&report).is_ok());
+        for (key, value) in [
+            ("identity", json!(["dead_code"])),
+            ("kind", json!("BUG")),
+            ("blocking", json!(false)),
+            ("location", json!(["src/main.rs", 2_147_483_648_u64])),
+            ("link", json!("https://")),
+            ("link", json!("https://example.org/path with spaces")),
+            ("link", json!("file:///tmp/data")),
+        ] {
+            let mut invalid = report.clone();
+            invalid["candidate"]["tools"]["clippy"]["findings"][0][key] = value;
+            assert!(decode(&invalid).is_err(), "{key}");
+        }
+        report["candidate"]["tools"]["audit"] = json!({"count":1,"findings":[{
+            "check":"audit","kind":"VULNERABILITY","identity":["RUSTSEC-2024-1234","foo","1",""],
+            "message":"vulnerable dependency","blocking":false
+        }]});
+        assert!(decode(&report).is_err());
     }
 
     /// Reject incomplete, stale, older and internally inconsistent CI artifacts.

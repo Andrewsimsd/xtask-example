@@ -143,7 +143,12 @@ fn context(root: &Path, source: &str, message: &mut Value) {
 ///
 /// - [`nextest::read`]
 /// - [`input::tests`]
-fn test_scan(dir: &Path, root: &Path, source: &str) -> Result<Scan, String> {
+fn test_scan(
+    dir: &Path,
+    root: &Path,
+    source: &str,
+    code: usize,
+) -> Result<(Scan, String, String), String> {
     let primary = nextest::read(&dir.join("primary.xml"))?;
     let coverage = nextest::read(&dir.join("coverage.xml"))?;
     if primary
@@ -162,11 +167,58 @@ fn test_scan(dir: &Path, root: &Path, source: &str) -> Result<Scan, String> {
             sites[&test.id] = json!(location);
         }
     }
-    input::tests(
-        &json!(primary),
-        &json!(coverage),
-        &sites,
-        status(dir, "nextest")?,
+    let scan = input::tests(&json!(primary), &json!(coverage), &sites, code)?;
+    Ok((scan, primary.run_id, coverage.run_id))
+}
+
+/// Confirm that release compilation completed and fresh coverage HTML exists.
+///
+/// # Errors
+///
+/// Rejects missing statuses, failed processes, malformed compiler output and
+/// empty or redirected coverage output.
+///
+/// # See also
+///
+/// - [`status`]
+/// - [`scan`]
+fn completion(dir: &Path, root: &Path) -> Result<Value, String> {
+    let release = status(dir, "release")?;
+    let clippy = status(dir, "clippy")?;
+    let coverage = status(dir, "coverage")?;
+    if release != 0 || clippy != 0 || coverage != 0 {
+        return Err("Release compilation, Clippy or coverage did not complete".into());
+    }
+    let records = evidence::records(read(dir, "release.jsonl")?.as_bytes())?;
+    let (last, preceding) = records
+        .split_last()
+        .ok_or("Missing release compiler output")?;
+    if last["reason"] != "build-finished"
+        || last["success"] != true
+        || preceding.iter().any(|record| {
+            !matches!(
+                record["reason"].as_str(),
+                Some("compiler-artifact" | "compiler-message" | "build-script-executed")
+            ) || record["message"]["level"] == "error"
+        })
+    {
+        return Err("Incomplete release compilation".into());
+    }
+    let html = root.join("target/llvm-cov/html/index.html");
+    let meta = fs::symlink_metadata(&html).map_err(|e| format!("Missing coverage HTML: {e}"))?;
+    if !meta.is_file()
+        || meta.len() == 0
+        || crate::artifacts::redirected(&meta)
+        || !html
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .starts_with(root)
+    {
+        return Err("Invalid coverage HTML".into());
+    }
+    Ok(
+        json!({"release":release,"clippy":clippy,"coverage":coverage,"html_bytes":meta.len(),
+        "audit":status(dir,"audit")?,"deny":status(dir,"deny")?,"nextest":status(dir,"nextest")?}),
     )
 }
 
@@ -188,16 +240,22 @@ fn scan(path: &Path, name: &str, source: &str, versions: &str, db: &str) -> Resu
     if read(&dir, "versions")? != versions || read(&dir, "after")? != versions {
         return Err("Toolchain or advisory revision changed".into());
     }
-    let mut scan = test_scan(&dir, &root, source)?;
+    let mut completion = completion(&dir, &root)?;
+    let (mut scan, primary, coverage) =
+        test_scan(&dir, &root, source, super::number(&completion, "nextest")?)?;
+    completion["primary_id"] = json!(primary);
+    completion["coverage_id"] = json!(coverage);
     let audit = serde_json::from_str(&read(&dir, "audit.json")?).map_err(|e| e.to_string())?;
     scan.findings.extend(diagnostics::audit(
         &audit,
-        status(&dir, "audit")?,
+        super::number(&completion, "audit")?,
         Some(db),
     )?);
     let deny = evidence::records(read(&dir, "deny.jsonl")?.as_bytes())?;
-    scan.findings
-        .extend(diagnostics::deny(&deny, status(&dir, "deny")?)?);
+    scan.findings.extend(diagnostics::deny(
+        &deny,
+        super::number(&completion, "deny")?,
+    )?);
     let mut clippy = evidence::records(read(&dir, "clippy.jsonl")?.as_bytes())?;
     clippy.retain(|r| {
         !matches!(
@@ -216,9 +274,7 @@ fn scan(path: &Path, name: &str, source: &str, versions: &str, db: &str) -> Resu
         let records: Vec<_> = scan.findings.iter().filter(|f| f.check == check).collect();
         tools[check] = json!({"count":records.len(),"findings":records});
     }
-    Ok(
-        json!({"tests":scan.total,"passed":scan.passed,"tools":tools,"release_checked":true,"coverage_verified":true}),
-    )
+    Ok(json!({"tests":scan.total,"passed":scan.passed,"tools":tools,"completion":completion}))
 }
 
 /// Read the two isolated scans and emit a comparison artifact.
@@ -255,14 +311,52 @@ pub fn comparison(path: &Path) -> TaskResult {
     super::text(&tools, "cargo nextest")?;
     let baseline = scan(path, "baseline", source, &versions, db)?;
     let candidate = scan(path, "candidate", source, &versions, db)?;
-    let result = json!({"comparison_version":1,"source":source,"target":target,"tools":tools,
+    let result = json!({"comparison_version":2,"source":source,"target":target,"tools":tools,
         "baseline":baseline,"candidate":candidate});
+    input::decode(&result)?;
     serde_json::to_writer_pretty(io::stdout().lock(), &result).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::function;
+    use super::{completion, function};
+    use crate::test_support::in_temp_dir;
+    use std::fs;
+
+    /// Require process statuses, successful release output and actual coverage HTML.
+    ///
+    /// # See also
+    ///
+    /// - [`completion`]
+    /// - [`super::scan`]
+    #[test]
+    fn completion_requires_all_staged_evidence() {
+        in_temp_dir("staged-results", |dir| {
+            let root = dir.canonicalize().unwrap();
+            let release = dir.join("release.jsonl");
+            for tool in ["audit", "deny", "release", "clippy", "nextest", "coverage"] {
+                fs::write(dir.join(format!("{tool}.status")), "0\n").unwrap();
+            }
+            fs::write(&release, r#"{"reason":"build-finished","success":true}"#).unwrap();
+            assert!(completion(dir, &root).is_err());
+            let html = dir.join("target/llvm-cov/html/index.html");
+            fs::create_dir_all(html.parent().unwrap()).unwrap();
+            fs::write(&html, "").unwrap();
+            assert!(completion(dir, &root).is_err());
+            fs::write(&html, "coverage").unwrap();
+            assert_eq!(completion(dir, &root).unwrap()["html_bytes"], 8);
+            for tool in ["release", "clippy", "coverage"] {
+                let path = dir.join(format!("{tool}.status"));
+                fs::write(&path, "101").unwrap();
+                assert!(completion(dir, &root).is_err());
+                fs::remove_file(&path).unwrap();
+                assert!(completion(dir, &root).is_err());
+                fs::write(&path, "0").unwrap();
+            }
+            fs::write(&release, r#"{"reason":"build-finished","success":false}"#).unwrap();
+            assert!(completion(dir, &root).is_err());
+        });
+    }
 
     /// Reject comments and closed functions without losing scope at inner braces.
     ///

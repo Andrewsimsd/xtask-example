@@ -58,11 +58,20 @@ struct Scan {
 /// - [`input::decode`]
 /// - [`output::generate`]
 /// - [`comparison`]
-pub fn render(path: &Path, output: &Path) -> TaskResult {
+pub fn render(path: &Path, output: &Path, pr: Option<(&str, &str)>) -> TaskResult {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let data: Value =
         serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
-    let (metadata, candidate, baseline) = input::decode(&data)?;
+    if let Some((source, target)) = pr {
+        input::verify_pr(&data, source, target)?;
+    }
+    let (mut metadata, candidate, baseline) = input::decode(&data)?;
+    metadata["mode"] = match (pr, baseline.is_some()) {
+        (Some(_), true) => "pr",
+        (None, false) => "strict",
+        _ => "review",
+    }
+    .into();
     let (dir, verdict) = output::generate(output, metadata, &candidate, baseline.as_ref())?;
     println!("{verdict} {}", dir.display());
     Ok(())
@@ -154,6 +163,7 @@ fn revision(sha: &str) -> TaskResult {
 fn validate_site(location: Option<&(String, usize)>) -> TaskResult {
     if let Some((name, line)) = location
         && (*line == 0
+            || i32::try_from(*line).is_err()
             || name.contains([':', '\\'])
             || name.chars().any(char::is_control)
             || name.split('/').any(|s| matches!(s, "" | "." | "..")))

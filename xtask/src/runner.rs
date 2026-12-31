@@ -68,7 +68,7 @@ pub fn run(task: Task<'_>) -> TaskResult {
         Task::Setup => setup(),
         Task::Ci => ci(),
         Task::Insight(kind, input) => insight::write(kind, input, io::stdout().lock()),
-        Task::Annotations(input, output) => annotations::render(input, output),
+        Task::Annotations(input, output, pr) => annotations::render(input, output, pr),
         Task::Comparison(path) => annotations::comparison(path),
         Task::TestResults(input) => insight::test_results(input, io::stdout().lock()),
         Task::Clean => {

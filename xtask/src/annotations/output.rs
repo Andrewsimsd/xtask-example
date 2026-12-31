@@ -75,6 +75,32 @@ fn annotation(finding: &Finding, label: &str, occurrence: usize) -> Value {
     note
 }
 
+/// Show blockers even when an annotation has no inline location on the PR diff.
+/// Keep the compared revisions and summary ahead of any truncated messages.
+///
+/// # See also
+///
+/// - [`compare`]
+/// - [`write_bundle`]
+fn details(summary: &str, metadata: &Value, notes: &[Value]) -> String {
+    let mut value = summary.to_owned();
+    if let (Some(source), Some(target)) = (metadata["source"].as_str(), metadata["target"].as_str())
+    {
+        let _ = write!(value, "\nSource {source:.12} → target {target:.12}");
+    }
+    for note in notes.iter().filter(|n| n["severity"] == "HIGH") {
+        if let Some(message) = note["message"].as_str() {
+            let _ = write!(value, "\n- {message}");
+        }
+        if value.len() > 2000 {
+            value.truncate(value.floor_char_boundary(1997));
+            value.push_str("...");
+            break;
+        }
+    }
+    value
+}
+
 /// Match occurrences per check and derive a build verdict without duplicate annotations.
 ///
 /// # Errors
@@ -204,7 +230,8 @@ fn write_bundle(
 ) -> Result<&'static str, String> {
     let mut verdict = "PASS";
     for (name, title) in REPORTS {
-        let (report, notes) = compare(name, title, current, baseline)?;
+        let (mut report, notes) = compare(name, title, current, baseline)?;
+        report["details"] = json!(details(super::text(&report, "details")?, &metadata, &notes));
         let key = format!("xtask-{name}");
         let dir = root.join(&key);
         fs::create_dir(&dir).map_err(|e| e.to_string())?;
@@ -227,7 +254,13 @@ fn write_bundle(
         if report["result"] == "FAIL" {
             verdict = "FAIL";
         }
-        metadata["reports"][key] = json!({"result":report["result"],"annotations":notes.len()});
+        let publication_key = match metadata["mode"].as_str() {
+            Some("pr") => Some(key.clone()),
+            Some("strict") => Some(format!("xtask-strict-{name}")),
+            _ => None,
+        };
+        metadata["reports"][key] = json!({"result":report["result"],"annotations":notes.len(),
+            "publication_key":publication_key});
     }
     save(&root.join("manifest.json"), &metadata)?;
     Ok(verdict)
@@ -427,6 +460,86 @@ mod tests {
             assert!(generate(dir, metadata, &failures(&"A".repeat(1001)), None).is_err());
             assert!(last.exists());
             assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+        });
+    }
+
+    /// Check Data Center request shapes, limits, grouping and off-diff visibility.
+    ///
+    /// # See also
+    ///
+    /// - [`write_bundle`]
+    /// - [`details`]
+    /// - [`annotation`]
+    #[test]
+    fn data_center_payloads_keep_blockers_visible_and_bounded() {
+        in_temp_dir("pr-contract", |dir| {
+            let metadata = json!({"source":"a".repeat(40),"target":"b".repeat(40),"mode":"pr"});
+            let mut run = failures("AB");
+            run.findings[1].message = "界".repeat(3000);
+            run.findings.push(Finding {
+                check: "audit".into(),
+                identity: vec!["notice".into()],
+                kind: "CODE_SMELL".into(),
+                blocking: false,
+                link: None,
+                location: None,
+                message: "advisory notice".into(),
+            });
+            let (root, verdict) = generate(dir, metadata, &run, Some(&failures("A"))).unwrap();
+            assert_eq!(verdict, "FAIL");
+            let load = |path: &str| {
+                serde_json::from_slice::<Value>(&fs::read(root.join(path)).unwrap()).unwrap()
+            };
+            let manifest = load("manifest.json");
+            assert_eq!(manifest["reports"].as_object().unwrap().len(), 5);
+            for key in [
+                "xtask-audit",
+                "xtask-deny",
+                "xtask-nextest",
+                "xtask-clippy",
+                "xtask-build",
+            ] {
+                assert_eq!(manifest["reports"][key]["publication_key"], key);
+                let report = load(&format!("{key}/report.json"));
+                assert_eq!(
+                    report["result"],
+                    if matches!(key, "xtask-nextest" | "xtask-build") {
+                        "FAIL"
+                    } else {
+                        "PASS"
+                    }
+                );
+                assert!(report["title"].is_string() && report["reporter"].is_string());
+                let data = report["data"].as_array().unwrap();
+                assert!(data.len() <= 6);
+                assert!(data.iter().all(|m| m["title"].is_string()
+                    && m["type"] == "NUMBER"
+                    && m["value"].is_u64()));
+                let details = report["details"].as_str().unwrap();
+                assert!(
+                    details.len() <= 2000
+                        && details.contains("aaaaaaaaaaaa")
+                        && details.contains("bbbbbbbbbbbb")
+                );
+                if key == "xtask-nextest" {
+                    assert!(details.contains("[Introduced]"));
+                }
+            }
+            let batch = load("xtask-nextest/batches/001.json");
+            let notes = batch["annotations"].as_array().unwrap();
+            assert_eq!(notes.len(), 2);
+            for (note, severity) in notes.iter().zip(["LOW", "HIGH"]) {
+                assert_eq!(note["severity"], severity);
+                assert_eq!(note["type"], "BUG");
+                assert!(note["message"].as_str().unwrap().len() <= 2000);
+                assert!(note.get("line").is_none());
+                let id = note["externalId"].as_str().unwrap();
+                assert_eq!(id.len(), 64);
+                assert_eq!(&load(&format!("xtask-nextest/annotations/{id}.json")), note);
+            }
+            let warnings = load("xtask-audit/batches/001.json");
+            assert_eq!(warnings["annotations"][0]["severity"], "MEDIUM");
+            assert_eq!(manifest["reports"]["xtask-build"]["annotations"], 0);
         });
     }
 }

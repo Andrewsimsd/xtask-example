@@ -54,11 +54,51 @@ expect 0 --help
 XTASK_CI_REPORT=missing expect 1 "$input" --output "$output"
 XTASK_CI_REPORT=$input expect 1 --output "$output"
 cmp "$output/$source_id/manifest.json" "$output/$source_id-2/manifest.json"
+grep -q '"mode": "strict"' "$output/$source_id/manifest.json"
+grep -q '"publication_key": "xtask-strict-build"' "$output/$source_id/manifest.json"
 cmp "$output/$source_id/xtask-clippy/batches/001.json" "$output/$source_id-2/xtask-clippy/batches/001.json"
 grep -q '"severity": "HIGH"' "$output/$source_id/xtask-clippy/annotations/"*.json
 sed 's/"success":true/"success":false/' "$input" > "$scratch/broken.json"
 expect 2 "$scratch/broken.json" --output "$output"
 [ ! -e "$output/$source_id-3" ]
+
+# PR jobs must supply both expected commit IDs and a verified paired artifact.
+target_id=abcdef0123456789abcdef0123456789abcdef01
+pair="$scratch/paired input.json"
+empty='{"count":0,"findings":[]}'
+common='"tests":1,"passed":1'
+completion='"release":0,"clippy":0,"coverage":0,"audit":0,"deny":0,"nextest":0,"html_bytes":999'
+warning='{"check":"clippy","kind":"CODE_SMELL","blocking":true,"identity":["dead_code","unused"],"message":"unused"}'
+cat > "$pair" <<EOF
+{
+  "comparison_version":2,"source":"$source_id","target":"$target_id",
+  "tools":{"database":"$source_id","cargo":"1","rustc":"1","cargo audit":"1","cargo deny":"1",
+           "cargo clippy":"1","cargo nextest":"1","cargo llvm-cov":"1"},
+  "baseline":{$common,"completion":{$completion,"primary_id":"a","coverage_id":"b"},
+    "tools":{"audit":$empty,"deny":$empty,"nextest":$empty,"clippy":{"count":1,"findings":[$warning]}}},
+  "candidate":{$common,"completion":{$completion,"primary_id":"c","coverage_id":"d"},
+    "tools":{"audit":$empty,"deny":$empty,"nextest":$empty,"clippy":{"count":1,"findings":[$warning]}}}
+}
+EOF
+out="$scratch/PR reports"
+expect 2 --pr "$source_id" "$target_id" "$input" --output "$out"
+expect 2 --pr "$target_id" "$source_id" "$pair" --output "$out"
+expect 2 --pr abc "$target_id" "$pair" --output "$out"
+XTASK_CI_REPORT=$pair expect 2 --pr "$source_id" "$target_id" --output "$out"
+[ ! -e "$out" ]
+expect 0 --pr "$source_id" "$target_id" "$pair" --output "$out"
+grep -q '"mode": "pr"' "$out/$source_id/manifest.json"
+grep -q '"publication_key": "xtask-build"' "$out/$source_id/manifest.json"
+grep -q '"result": "PASS"' "$out/$source_id/xtask-build/report.json"
+grep -q '"severity": "LOW"' "$out/$source_id/xtask-clippy/annotations/"*.json
+sed '/"candidate"/,$s/unused/unused_new/g' "$pair" > "$scratch/new.json"
+expect 1 "$scratch/new.json" --pr "$source_id" "$target_id" --output "$out"
+grep -q '"result": "FAIL"' "$out/$source_id-2/xtask-build/report.json"
+grep -q 'Introduced.*unused_new' "$out/$source_id-2/xtask-clippy/report.json"
+grep -q '"severity": "HIGH"' "$out/$source_id-2/xtask-clippy/annotations/"*.json
+expect 0 "$pair" --output "$out"
+grep -q '"mode": "review"' "$out/$source_id-3/manifest.json"
+grep -q '"publication_key": null' "$out/$source_id-3/manifest.json"
 if sh "$scripts/collect.sh" 2>/dev/null; then
     echo 'Missing target unexpectedly accepted' >&2
     exit 1

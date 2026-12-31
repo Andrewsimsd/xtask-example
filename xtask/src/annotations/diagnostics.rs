@@ -85,7 +85,12 @@ pub(super) fn audit(
             };
             findings.push(Finding {
                 check: "audit".into(),
-                kind: "VULNERABILITY".into(),
+                kind: if blocking {
+                    "VULNERABILITY"
+                } else {
+                    "CODE_SMELL"
+                }
+                .into(),
                 blocking,
                 identity: vec![
                     id.into(),
@@ -212,7 +217,7 @@ fn policy_finding(fields: &Value) -> Result<Finding, String> {
         check: "deny".into(),
         identity,
         message: format!("{code}: {message}"),
-        kind: if id.is_some() {
+        kind: if id.is_some() && fields["severity"] == "error" {
             "VULNERABILITY"
         } else {
             "CODE_SMELL"

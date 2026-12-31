@@ -64,8 +64,14 @@ scan() (
     code=0
     cargo deny --format json --offline --locked check all --show-stats 2> "$evidence/deny.jsonl" || code=$?
     printf '%s\n' "$code" > "$evidence/deny.status"
-    cargo check --release --locked
-    cargo clippy --locked --workspace --message-format=json -- -W clippy::pedantic > "$evidence/clippy.jsonl"
+    code=0
+    cargo check --release --locked --message-format=json-render-diagnostics > "$evidence/release.jsonl" || code=$?
+    printf '%s\n' "$code" > "$evidence/release.status"
+    [ "$code" = 0 ] || fail "Release compilation failed"
+    code=0
+    cargo clippy --locked --workspace --message-format=json -- -W clippy::pedantic > "$evidence/clippy.jsonl" || code=$?
+    printf '%s\n' "$code" > "$evidence/clippy.status"
+    [ "$code" = 0 ] || fail "Clippy compilation failed"
     xml=target/nextest/ci/junit.xml
     [ ! -e "$xml" ] || fail "Stale JUnit report"
     code=0
@@ -75,8 +81,12 @@ scan() (
     mv "$xml" "$evidence/primary.xml"
     html=target/llvm-cov/html/index.html
     [ ! -e "$html" ] || fail "Stale coverage"
-    cargo llvm-cov nextest --locked --workspace --profile ci --ignore-run-fail --html
-    [ -s "$html" ] && [ -f "$xml" ] && [ ! -L "$xml" ] || fail "Missing coverage evidence"
+    code=0
+    cargo llvm-cov nextest --locked --workspace --profile ci --ignore-run-fail --html || code=$?
+    printf '%s\n' "$code" > "$evidence/coverage.status"
+    [ "$code" = 0 ] || fail "Coverage failed"
+    [ -f "$html" ] && [ -s "$html" ] && [ ! -L "$html" ] \
+        && [ -f "$xml" ] && [ ! -L "$xml" ] || fail "Missing coverage evidence"
     mv "$xml" "$evidence/coverage.xml"
     git diff --exit-code --quiet || fail "Tracked files changed during validation"
     versions > "$evidence/after"

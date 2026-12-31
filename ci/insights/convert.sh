@@ -4,7 +4,8 @@ set -eu
 
 kind=$1
 shift
-root=$(CDPATH= cd -P "$(dirname -- "$0")/../.." && pwd -P)
+scripts=$(CDPATH= cd -P "$(dirname -- "$0")" && pwd -P)
+root=$(CDPATH= cd -P "$scripts/../.." && pwd -P)
 case $kind in
     nextest)
         default_input=$root/target/nextest/ci/junit.xml
@@ -45,7 +46,7 @@ output=${2-"$root/artifacts/$kind-insight.json"}
 [ -f "$input" ] && [ -r "$input" ] || fail "Cannot read input file $input"
 
 convert() {
-    cargo run --quiet --locked --manifest-path "$root/xtask/Cargo.toml" -- insight "$kind" "$input"
+    sh "$scripts/xtask.sh" insight "$kind" "$input"
 }
 
 if [ "$output" = - ]; then

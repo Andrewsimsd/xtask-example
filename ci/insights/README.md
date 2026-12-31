@@ -2,9 +2,11 @@
 
 Generate JSON for **manual publication** to Bitbucket Data Center 10.2.
 The renderer reads one saved JSON artifact. No Bitbucket client, credentials
-or Bamboo connection are required.
+or Bamboo connection are required. For a PR job, use the
+[paired workflow](#pull-request-workflow) and `--pr` so only newly introduced
+blocking findings fail the report.
 
-## Collect once, render offline
+## Strict builds and offline rendering
 
 Run [`cargo xtask ci`](../../README.md#quick-start) at the project root. Each
 task contributes evidence during its normal execution. Keep the exact
@@ -34,7 +36,10 @@ XTASK_BIN="$PWD/xtask/target/release/xtask" sh ci/insights/annotations.sh "$XTAS
 
 Use `xtask.exe` on Windows and adjust the binary path for a custom Cargo
 target directory. CI reports predating [evidence version 1](../../xtask/src/evidence.rs)
-are rejected.
+are rejected. Plain rendering accepts saved comparisons for local review,
+including version 1 pairs. Only `--pr` checks an artifact against both
+expected PR revisions. Use separate keys such as `xtask-strict-clippy` and
+`xtask-strict-build` for strict reports or summaries.
 
 | Exit | Renderer result |
 | --- | --- |
@@ -42,10 +47,10 @@ are rejected.
 | 1 | Complete bundle with blocking findings. Review and upload the failing results too. |
 | 2 | Missing or invalid input, incomplete analysis or rendering error. Do not reuse an older bundle. |
 
-## Optional target comparison
+## Pull request workflow
 
-For regression-aware verdicts, collect a **paired artifact** instead of
-combining independent CI reports. This step needs Git, a shell, `mktemp` and the
+For regression-aware verdicts, collect a **paired artifact** containing
+both scans from the same job. This step needs Git, a shell, `mktemp` and the
 [Rust tools](../../README.md#quick-start). The normal strict CI workflow
 does not need this step.
 
@@ -66,13 +71,17 @@ dependencies. Audit uses `--no-fetch --no-yanked` to avoid refreshing a
 separate registry index. Keep the [regular strict CI checks](../../README.md#commands)
 for the full registry policy.
 
+### Task 1 — run Cargo and save evidence
+
+Supply `SOURCE_SHA` and `TARGET_SHA` from trusted, current PR metadata.
+Use full lowercase commit IDs, ensure both commits exist locally and select
+the PR's actual destination branch. The examples use environment variables
+you define in the job.
+
 ```sh
-sh ci/insights/collect.sh --source <source-ref> --target <target-ref>
-sh ci/insights/annotations.sh <printed-comparison-json-path>
+sh ci/insights/collect.sh --source "$SOURCE_SHA" --target "$TARGET_SHA"
 ```
 
-Substitute local branch names, locally available remote-tracking refs or
-commit IDs. Refresh your refs yourself and select the actual PR target.
 The collector neither fetches refs nor discovers PRs. Uncommitted edits
 are excluded. The selected commits need a root `Cargo.lock` and the
 [`ci` Nextest profile](../../.config/nextest.toml).
@@ -81,10 +90,29 @@ are excluded. The selected commits need a root `Cargo.lock` and the
 Compiling and testing a revision executes its code. Temporary clones protect
 your checkout from merge conflicts but provide no security sandbox.
 
-The collector saves versioned target and merge findings together under
-`artifacts/comparison-*.json`. Exit 0 means collection completed. Apply
-the renderer's verdict separately. Exit 2 means collection failed. Keep
-both kinds of input artifact until publication is complete.
+The collector runs Cargo on the target and prospective merge. Version 2
+records the six command statuses, verified HTML size, four independent
+Nextest run IDs and normalized findings in `artifacts/comparison-*.json`.
+Exit 0 means collection completed. Transfer **only the printed file** to
+the next task. Block on any collection error and skip rendering.
+
+### Task 2 — render and enforce the PR verdict
+
+Set `COMPARISON_JSON` to the transferred artifact. Obtain both commit IDs
+again from trusted PR metadata, independently of the file. Run the renderer
+with the expected IDs and explicit path.
+
+```sh
+sh ci/insights/annotations.sh --pr "$SOURCE_SHA" "$TARGET_SHA" "$COMPARISON_JSON"
+```
+
+This task never reruns the checks. PR mode rejects strict reports, version 1
+comparisons, missing evidence and mismatched commits before writing files.
+It ignores the `XTASK_CI_REPORT` fallback. Propagate the renderer status to
+Bamboo. Keep the printed bundle for manual publication on 0 or 1, including
+failures. Exit 2 must block the job without publishing any previous bundle.
+Use the current run's trusted artifact even when both IDs are unchanged.
+Matching IDs alone cannot detect an older advisory database or toolchain.
 
 ## Generated bundle
 
@@ -108,7 +136,9 @@ can differ from the recorded commit and inline locations are omitted.
 Paired bundles include the common advisory revision. Each of `xtask-audit`, `xtask-deny`,
 `xtask-clippy`, `xtask-nextest` and `xtask-build` has a report. Annotation
 files exist only for current findings. The build aggregates the four
-individual verdicts without duplicating inline comments. Compilation and
+individual verdicts without duplicating inline comments. PR report details
+show both short commit IDs and a bounded list of blocking diagnostics, even
+when a particular finding has no valid inline location. Compilation and
 coverage must complete before a bundle can be generated.
 
 ## Manual PUT requests
@@ -119,7 +149,17 @@ bodies and `Content-Type: application/json`. Review diagnostics for sensitive
 information. Confirm that the source hash is still the PR head and the target
 is still current. Regenerate if either changed.
 
-For each report key, let `R` be the following URL with values substituted.
+Check `manifest.json` before publication. Select the key from
+`reports[folder].publication_key`. For example, the local `xtask-build`
+folder stays the same in every mode.
+
+| Manifest `mode` | Publication key for `xtask-build` | Intended use |
+| --- | --- | --- |
+| `pr` | `xtask-build` | PR decoration and blocking after `--pr` validation. |
+| `strict` | `xtask-strict-build` | Strict branch reporting under separate keys. |
+| `review` | `null` | Local comparison review only. Skip publication. |
+
+For each non-null publication key, let `R` be the following URL with values substituted.
 Use the **source commit** from the manifest, including for a prospective merge.
 
 ```text
@@ -128,12 +168,12 @@ https://<bitbucket>/rest/insights/latest/projects/<projectKey>/repos/<repository
 
 | Order | Request | Body |
 | --- | --- | --- |
-| 1 | `PUT R` | `<key>/report.json` |
+| 1 | `PUT R` | `<folder>/report.json` |
 | 2 | `DELETE R/annotations` | Empty. Clear previous annotations even when the new count is zero. |
-| 3 | `PUT R/annotations/<externalId>` | The matching `<key>/annotations/<externalId>.json` object. Repeat for each file. |
+| 3 | `PUT R/annotations/<externalId>` | The matching `<folder>/annotations/<externalId>.json` object. Repeat for each file. |
 
 Alternatively, replace step 3 with one `POST R/annotations` per
-`<key>/batches/*.json` in numeric order. Each batch contains at most 100
+`<folder>/batches/*.json` in numeric order. Each batch contains at most 100
 annotations in an `annotations` array. Choose one approach per run. IDs
 are deterministic, messages are limited to 2,000 UTF-8 bytes and generation
 stops above 1,000 annotations per report. Check the server's configured
@@ -153,11 +193,12 @@ or database version, or changed validation configuration stops comparison.
 ```mermaid
 flowchart TD
     A["cargo xtask ci"] --> B["Versioned CI JSON"]
-    C["collect.sh scans target and merge"] --> D["Paired comparison JSON"]
-    B --> E{"Complete evidence?"}
-    D --> E
-    E -->|No| F["Stop without a new bundle"]
-    E -->|Yes| G["annotations.sh writes local PUT bodies"]
+    C["collect.sh runs Cargo twice"] --> D["Paired comparison JSON"]
+    B --> H["annotations.sh for strict builds"]
+    D --> E{"--pr validates both commits and all evidence?"}
+    E -->|No| F["Block without a new bundle"]
+    E -->|Yes| G["Write PR reports and annotations"]
+    H --> I["Write strict reports under separate publication keys"]
 ```
 
 [diagnostics.rs](../../xtask/src/annotations/diagnostics.rs) extracts individual findings from tool
@@ -200,17 +241,19 @@ Identical diagnostics in indistinguishable contexts are matched by count.
 
 No server configuration is changed. If adopting these files as merge gates,
 review [Bitbucket's merge checks](https://confluence.atlassian.com/bitbucketserver102/checks-for-merging-pull-requests-1791787746.html).
-Under **Repository Settings → Code Insights**, require a passing report
-for each of the five keys. For `xtask-clippy` optionally block **HIGH** annotations
-on changed lines. Keep annotation blocking off for audit, deny, Nextest
-and build. Their report verdicts cover dependencies, tests and findings
-outside the diff. Lower thresholds could block unrelated existing issues.
+Under **Repository Settings → Code Insights**, require **`xtask-build` to
+pass**. This gate includes regressions outside the diff, dependency issues
+and test failures. Require the four individual reports too if every report
+must be present. Only `xtask-clippy` needs an optional **HIGH** annotation
+threshold for changed lines. Keep annotation blocking off for audit, deny,
+Nextest and build. Lower thresholds could block unrelated existing issues.
 
-Manual publication cannot prove a build completed or prevent stale server
-results. Keep successful-build requirements in place until a trusted PR job
-validates both refs and verifies publication. If automating later, require
-that regression-aware PR job, propagate analysis and publication failures,
-and avoid a separate strict JUnit blocker for the same PR. Keep
+Bitbucket keys belong to commits. If several PRs share a source commit but
+have different targets, a later publication can replace an earlier result.
+Verify the target again before publication and require the matching Bamboo
+PR validation build to succeed. Fail that job on incomplete analysis or
+required publication errors. Avoid a separate strict build or JUnit blocker
+for the same PR. Keep
 `cargo xtask ci` strict for main builds. The existing [shell wrappers](convert.sh)
 still produce summary reports and do not generate annotations.
 

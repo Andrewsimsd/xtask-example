@@ -17,7 +17,7 @@ pub enum Task<'a> {
     /// Read complete Nextest evidence for the local annotation generator.
     TestResults(&'a Path),
     /// Render one CI or comparison artifact in a fresh output directory.
-    Annotations(&'a Path, &'a Path),
+    Annotations(&'a Path, &'a Path, Option<(&'a str, &'a str)>),
     /// Assemble the two scans prepared by the local collection script.
     Comparison(&'a Path),
     Check(Check),
@@ -175,8 +175,17 @@ pub fn parse<'a>(args: &[&'a str]) -> Result<Task<'a>, String> {
         ["setup"] => Ok(Task::Setup),
         ["ci"] => Ok(Task::Ci),
         ["clean"] => Ok(Task::Clean),
-        ["annotations", input, output] if !input.is_empty() && !output.is_empty() => {
-            Ok(Task::Annotations(Path::new(*input), Path::new(*output)))
+        ["annotations", input, output] if !input.is_empty() && !output.is_empty() => Ok(
+            Task::Annotations(Path::new(*input), Path::new(*output), None),
+        ),
+        ["annotations", input, output, "--pr", source, target]
+            if !input.is_empty() && !output.is_empty() =>
+        {
+            Ok(Task::Annotations(
+                Path::new(*input),
+                Path::new(*output),
+                Some((source, target)),
+            ))
         }
         ["comparison", path] if !path.is_empty() => Ok(Task::Comparison(Path::new(*path))),
         ["test-results", input] if !input.is_empty() => Ok(Task::TestResults(Path::new(*input))),
@@ -228,7 +237,9 @@ pub fn print_help() {
     println!("  ci        Run all checks and save text and JSON reports in artifacts/");
     println!("  clean     Remove only CI report files from artifacts/");
     println!("  insight   Convert Nextest XML or a CI report to Code Insights JSON on stdout");
-    println!("  annotations <input> <output>   Generate report and annotation files offline");
+    println!(
+        "  annotations <input> <output> [--pr SOURCE_SHA TARGET_SHA]   Render offline reports"
+    );
     println!("  comparison <directory>         Validate the paired scans from collect.sh");
     println!("  test-results <junit.xml>   Print validated Nextest totals and failures as JSON");
     println!("  help      Display this message");

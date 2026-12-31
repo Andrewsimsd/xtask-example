@@ -46,7 +46,7 @@ a failure.
 | `cargo xtask ci` | Run each check once and save text and JSON reports with machine-readable evidence under `artifacts/`. |
 | `cargo xtask clean` | Delete saved CI reports and print how many files were removed. |
 | `cargo xtask insight [kind] <input>` | Print a Bitbucket Code Insights JSON payload. The default kind is `nextest`. |
-| `cargo xtask annotations <input> <output>` | Render a saved artifact. The [shell wrapper](ci/insights/annotations.sh) translates the verdict to an exit code. |
+| `cargo xtask annotations <input> <output> [--pr SOURCE_SHA TARGET_SHA]` | Render a saved artifact. The [shell wrapper](ci/insights/annotations.sh) translates the verdict to an exit code. |
 | `cargo xtask comparison <directory>` | Validate the paired scans staged by [collect.sh](ci/insights/collect.sh). |
 | `cargo xtask test-results <junit.xml>` | Export validated test totals, failed IDs and available panic sites for local annotations. |
 
@@ -63,7 +63,38 @@ leave the combined CI reports alone.
 | `nextest` | Test the workspace with Nextest. The primary CI run selects the `ci` profile. |
 | `llvm-cov` | Rerun the tests under coverage and generate HTML, normally at `target/llvm-cov/html/index.html`. CI uses the separate `coverage` profile. |
 
-## Generate Bitbucket annotations locally
+## Generate Bitbucket reports for a pull request
+
+Use two tasks for a PR. The first runs Cargo checks. The second reads the
+saved evidence and writes Bitbucket Data Center Code Insights reports and
+annotations for manual publication. Neither script uploads anything.
+
+1. Supply the current full source and target commit IDs from the PR in
+   `SOURCE_SHA` and `TARGET_SHA`. Make both commits available locally and
+   [prepare the Cargo caches](ci/insights/README.md#pull-request-workflow).
+   Run the collector in a fresh checkout.
+
+   ```sh
+   sh ci/insights/collect.sh --source "$SOURCE_SHA" --target "$TARGET_SHA"
+   ```
+
+2. Pass only the printed paired artifact to the rendering task. Set
+   `COMPARISON_JSON` to its path. Recheck the PR revisions independently
+   and supply their current full IDs.
+
+   ```sh
+   sh ci/insights/annotations.sh --pr "$SOURCE_SHA" "$TARGET_SHA" "$COMPARISON_JSON"
+   ```
+
+Require a passing `xtask-build` report and successful PR validation.
+Existing findings remain visible. New blocking findings fail validation,
+including regressions outside the diff. Exit 0 means pass, 1 means a
+complete failing bundle, and 2 means no usable bundle. Preserve failures.
+Strict CI and JUnit results should not independently block the same PR.
+Use only a manifest with `mode: pr` for the PR gate and follow each
+report's `publication_key`. See the [publication and merge settings](ci/insights/README.md#manual-put-requests).
+
+## Generate strict reports locally
 
 Run `cargo xtask ci` once. Give the [offline renderer](ci/insights/annotations.sh)
 the exact JSON path it prints, including when a policy check fails. Replace
@@ -80,7 +111,7 @@ tested source or uploads files. The bundle contains reports and individual
 annotation bodies for manual PUT requests. See the [annotation guide](ci/insights/README.md)
 for exit codes, optional target comparison and endpoints.
 
-## Run in Bamboo or GitLab CI
+## Strict branch builds in Bamboo or GitLab CI
 
 1. Give each job a separate checkout. Preinstall compatible versions of Rust,
    Git, Clippy, LLVM tools and the four Cargo extensions on the agent or runner.
@@ -97,12 +128,12 @@ for exit codes, optional target comparison and endpoints.
 
 The [shell scripts in `ci/insights/`](ci/insights/) convert saved results into
 [Bitbucket Data Center Code Insights reports](https://developer.atlassian.com/server/bitbucket/rest/v1002/api-group-builds-and-deployments/).
-They use a POSIX shell, `mktemp` and Cargo to run the
-[converter](xtask/src/insight.rs) with `xtask/Cargo.lock`. Git Bash works on
-Windows. Conversion runs no checks and performs no upload. These summaries
-lack individual diagnostics. Use the [local generator](ci/insights/README.md)
-for annotations. Both workflows use the same keys, so choose one report
-per check and commit.
+They use a POSIX shell, `mktemp` and either `XTASK_BIN` or the
+[locked offline converter](xtask/src/insight.rs). Git Bash works on Windows.
+Conversion runs no checks and performs no upload. These summaries lack
+individual annotations. Publish summaries or strict reports under separate
+keys such as `xtask-strict-build`. Reserve the five `xtask-<kind>` keys for
+[verified PR results](ci/insights/README.md#pull-request-workflow).
 
 | Kind | Script | What the verdict covers |
 | --- | --- | --- |
@@ -134,52 +165,6 @@ shell summaries omit individual advisory and lint counts. Review
 diagnostics for sensitive information before publishing to pull requests.
 A valid failure produces `FAIL` and a successful conversion. Invalid input
 leaves any previous output intact. `cargo xtask clean` preserves these payloads.
-
-### Optional Bamboo summary example
-
-Use a fresh checkout for each build. From the repository root, save the
-current run's stdout in the validation task and return the original CI status.
-
-```sh
-set -eu
-mkdir -p target
-status=0
-cargo xtask ci > target/xtask-ci.log || status=$?
-cat target/xtask-ci.log
-exit "$status"
-```
-
-Configure a Bamboo final task to run in the same checkout even when validation
-fails. Configure authentication separately on the agent. Set
-`BITBUCKET_REPORTS_URL` to the reports endpoint for the tested commit, following
-[Atlassian's CI guide](https://developer.atlassian.com/server/bitbucket/tutorials-and-examples/code-insights-tutorial/).
-
-```text
-https://<bitbucket>/rest/insights/latest/projects/<projectKey>/repos/<repositorySlug>/commits/<commitId>/reports
-```
-
-The final task selects the saved report once. It publishes each successful
-conversion under a distinct stable key, so one missing input cannot cause
-an older payload to be uploaded.
-
-```sh
-set -eu
-XTASK_CI_REPORT=$(sed -n 's/^Generated report: \(.*\.json\)$/\1/p' target/xtask-ci.log)
-: "${XTASK_CI_REPORT:?No JSON report from this build}"
-export XTASK_CI_REPORT
-status=0
-for kind in nextest audit deny clippy build; do
-    if sh "ci/insights/$kind-insight.sh"; then
-        curl --fail --silent --show-error --request PUT \
-          --header 'Content-Type: application/json' \
-          --data-binary "@artifacts/$kind-insight.json" \
-          "$BITBUCKET_REPORTS_URL/xtask-$kind" || status=1
-    else
-        status=1
-    fi
-done
-exit "$status"
-```
 
 ## CI reports
 
